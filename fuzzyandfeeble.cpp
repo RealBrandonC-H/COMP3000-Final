@@ -1,4 +1,4 @@
-﻿#define NOMINMAX //for min & max function
+#define NOMINMAX //for min & max function
 #include <wbemidl.h> //for WMI
 #include <comdef.h> //for WMI
 #include <algorithm> //for transform function
@@ -568,7 +568,9 @@ static std::string BuildRAMSection(
             else {
                 MatchResult m = FindBestMatch(desc, ramDb);
                 if (capGB < 4) {
-                    out << "  Matched  :\r\n  (RAM under 4GB not collected)\r\n";
+                    out << "  Matched  :\r\n  (RAM under 4GB Obsolete and not Aggregated)\r\n\r\n"
+                        << "  Rank     :\r\n  " 
+                        << RankLabel(0, m.totalInDb);
                 }
                 else if (m.found) {
                     out << "  Matched  :\r\n  " << m.matched.brand
@@ -605,28 +607,31 @@ static HWND g_hEdit[3] = { nullptr, nullptr, nullptr };
 static HWND g_hWnd = nullptr;
 static HBRUSH g_hDarkBrush = nullptr;
 
-// ── Start-menu controls ────────────────────────────────────────────────────
-static HWND g_hMenuTitle = nullptr;   // large title label
-static HWND g_hMenuSub = nullptr;   // subtitle label
-static HWND g_hStartBtn = nullptr;   // owner-draw launch button
 
-// ── App state ─────────────────────────────────────────────────────────────
+static HWND g_hMenuTitle = nullptr;
+static HWND g_hMenuSub = nullptr;
+static HWND g_hStartBtn = nullptr;
+static HWND g_hMarkBtn = nullptr;
+static HWND g_hLastScanLabel = nullptr;
+
+
 enum AppState { STATE_MENU, STATE_SCANNING, STATE_RUNNING };
 static AppState g_appState = STATE_MENU;
 
-// ── Shared data (written once before window creation) ─────────────────────
+
 static std::vector<BenchmarkStruct> g_cpuDb;
 static std::vector<BenchmarkStruct> g_gpuDb;
 static std::vector<BenchmarkStruct> g_ramDb;
 static ReportSections               g_report;
 
-// ── Fonts (created in WinMain, deleted after message loop) ────────────────
+
 static HFONT g_hFontTitle = nullptr;
 static HFONT g_hFontSub = nullptr;
 static HFONT g_hFontBtn = nullptr;
 static HFONT g_hFontMono = nullptr;
 
 #define ID_START_BTN  1001
+#define ID_MARK_BTN   1002
 #define WM_SCAN_DONE  (WM_APP + 1)
 
 static const COLORREF COL_BG = RGB(28, 28, 28);  // dark grey
@@ -634,10 +639,53 @@ static const COLORREF COL_TEXT = RGB(255, 255, 255);  // white text
 static const COLORREF COL_BTN_NORM = RGB(0, 120, 215);  // button col
 static const COLORREF COL_BTN_HOT = RGB(0, 90, 170);  // pressed col
 static const COLORREF COL_BTN_SCAN = RGB(60, 60, 60);
+static const COLORREF COL_BTN2_NORM = RGB(0, 120, 215);  // CSV button
+static const COLORREF COL_BTN2_HOT = RGB(0, 90, 170);  // CSV pressed
 
 const wchar_t* CLASS_NAME = L"HWRankerWindow";
 
-// ── Background thread: runs WMI scan, posts WM_SCAN_DONE when done ─────────
+
+static const char* LAST_PRESSED_FILE = "last_pressed.txt";
+
+static time_t LoadLastPressedTime() {
+    std::ifstream f(LAST_PRESSED_FILE);
+    if (!f.is_open()) return 0;
+    long long t = 0;
+    f >> t;
+    return static_cast<time_t>(t);
+}
+
+static void SaveLastPressedTime(time_t t) {
+    std::ofstream f(LAST_PRESSED_FILE);
+    if (f.is_open()) f << static_cast<long long>(t);
+}
+
+static std::wstring FormatTimeSince(time_t t) {
+    if (t == 0) return L"Last pressed: Never";
+    time_t now = ::time(nullptr);
+    long long diff = static_cast<long long>(::difftime(now, t));
+    if (diff < 0) diff = 0;
+
+    long long secs = diff % 60;
+    long long mins = (diff / 60) % 60;
+    long long hrs = (diff / 3600) % 24;
+    long long days = diff / 86400;
+
+    wchar_t buf[128];
+    if (days > 0)
+        swprintf(buf, 128, L"Last pressed: %lld day%ls, %lldh %lldm ago",
+            days, days == 1 ? L"" : L"s", hrs, mins);
+    else if (hrs > 0)
+        swprintf(buf, 128, L"Last pressed: %lldh %lldm %llds ago", hrs, mins, secs);
+    else if (mins > 0)
+        swprintf(buf, 128, L"Last pressed: %lldm %llds ago", mins, secs);
+    else
+        swprintf(buf, 128, L"Last pressed: %llds ago", secs);
+
+    return std::wstring(buf);
+}
+
+
 static DWORD WINAPI ScanThreadProc(LPVOID) {
     WMISession wmi;
     g_report = BuildReport(wmi, g_cpuDb, g_gpuDb, g_ramDb);
@@ -645,36 +693,40 @@ static DWORD WINAPI ScanThreadProc(LPVOID) {
     return 0;
 }
 
-// ── Helper: show/hide the three column edit panes ─────────────────────────
+
 static void ShowEdits(bool visible) {
     int cmd = visible ? SW_SHOW : SW_HIDE;
     for (int i = 0; i < 3; ++i)
         if (g_hEdit[i]) ShowWindow(g_hEdit[i], cmd);
 }
 
-// ── Helper: show/hide the start-menu controls ─────────────────────────────
+
 static void ShowMenu(bool visible) {
     int cmd = visible ? SW_SHOW : SW_HIDE;
-    if (g_hMenuTitle) ShowWindow(g_hMenuTitle, cmd);
-    if (g_hMenuSub)   ShowWindow(g_hMenuSub, cmd);
-    if (g_hStartBtn)  ShowWindow(g_hStartBtn, cmd);
+    if (g_hMenuTitle)    ShowWindow(g_hMenuTitle, cmd);
+    if (g_hMenuSub)      ShowWindow(g_hMenuSub, cmd);
+    if (g_hStartBtn)     ShowWindow(g_hStartBtn, cmd);
+    if (g_hMarkBtn)      ShowWindow(g_hMarkBtn, cmd);
+    if (g_hLastScanLabel)ShowWindow(g_hLastScanLabel, cmd);
 }
 
-// ── Layout helper called from WM_SIZE ─────────────────────────────────────
+
 static void LayoutMenuControls(HWND hWnd) {
     RECT rc;
     GetClientRect(hWnd, &rc);
     int W = rc.right - rc.left;
     int H = rc.bottom - rc.top;
 
-    // Block: title(50) + gap(16) + sub(36) + gap(32) + btn(52)  = 186 px
+
     const int titleH = 50, subH = 36, btnH = 52, btnW = 220;
-    const int gap1 = 16, gap2 = 32;
-    const int blockH = titleH + gap1 + subH + gap2 + btnH;
+    const int labelH = 20, markBtnH = 40, markBtnW = 220;
+    const int gap1 = 16, gap2 = 32, gap3 = 16, gap4 = 8;
+    const int blockH = titleH + gap1 + subH + gap2 + btnH
+        + gap3 + labelH + gap4 + markBtnH;
     int y = (H - blockH) / 2;
     if (y < 20) y = 20;
 
-    int pad = W / 8;  // horizontal padding for text labels
+    int pad = W / 8;
 
     if (g_hMenuTitle)
         MoveWindow(g_hMenuTitle, pad, y, W - 2 * pad, titleH, TRUE);
@@ -682,16 +734,28 @@ static void LayoutMenuControls(HWND hWnd) {
     if (g_hMenuSub)
         MoveWindow(g_hMenuSub, pad, y + titleH + gap1, W - 2 * pad, subH, TRUE);
 
+    int btnY = y + titleH + gap1 + subH + gap2;
     if (g_hStartBtn) {
         int bx = (W - btnW) / 2;
-        MoveWindow(g_hStartBtn, bx, y + titleH + gap1 + subH + gap2, btnW, btnH, TRUE);
+        MoveWindow(g_hStartBtn, bx, btnY, btnW, btnH, TRUE);
+    }
+
+    int labelY = btnY + btnH + gap3;
+    if (g_hLastScanLabel) {
+        MoveWindow(g_hLastScanLabel, pad, labelY, W - 2 * pad, labelH, TRUE);
+    }
+
+    int markBtnY = labelY + labelH + gap4;
+    if (g_hMarkBtn) {
+        int bx = (W - markBtnW) / 2;
+        MoveWindow(g_hMarkBtn, bx, markBtnY, markBtnW, markBtnH, TRUE);
     }
 }
 
 LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
 
-        // ── Resize: layout depends on current state ────────────────────────────
+
     case WM_SIZE: {
         RECT rc;
         GetClientRect(hWnd, &rc);
@@ -711,7 +775,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
     }
 
-                // ── Dark theme for edit & static controls ─────────────────────────────
+
     case WM_CTLCOLOREDIT:
     case WM_CTLCOLORSTATIC: {
         HDC hdc = (HDC)wParam;
@@ -720,22 +784,23 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return (LRESULT)g_hDarkBrush;
     }
 
-                          // ── Owner-draw for the launch button ──────────────────────────────────
+
     case WM_DRAWITEM: {
         DRAWITEMSTRUCT* dis = (DRAWITEMSTRUCT*)lParam;
-        if (dis->CtlID == ID_START_BTN) {
+
+
+        auto DrawBtn = [&](COLORREF normCol, COLORREF hotCol) {
             bool pressed = (dis->itemState & ODS_SELECTED) != 0;
             bool disabled = (dis->itemState & ODS_DISABLED) != 0;
 
             COLORREF face = disabled ? COL_BTN_SCAN
-                : pressed ? COL_BTN_HOT
-                : COL_BTN_NORM;
+                : pressed ? hotCol
+                : normCol;
 
             HBRUSH br = CreateSolidBrush(face);
             FillRect(dis->hDC, &dis->rcItem, br);
             DeleteObject(br);
 
-            // Subtle 1-px border
             HPEN pen = CreatePen(PS_SOLID, 1, RGB(255, 255, 255));
             HPEN old = (HPEN)SelectObject(dis->hDC, pen);
             RECT r = dis->rcItem;
@@ -747,7 +812,6 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             SelectObject(dis->hDC, old);
             DeleteObject(pen);
 
-            // Button label
             SetTextColor(dis->hDC, COL_TEXT);
             SetBkMode(dis->hDC, TRANSPARENT);
             if (g_hFontBtn) SelectObject(dis->hDC, g_hFontBtn);
@@ -758,13 +822,20 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
             if (dis->itemState & ODS_FOCUS)
                 DrawFocusRect(dis->hDC, &dis->rcItem);
+            };
 
+        if (dis->CtlID == ID_START_BTN) {
+            DrawBtn(COL_BTN_NORM, COL_BTN_HOT);
+            return TRUE;
+        }
+        if (dis->CtlID == ID_MARK_BTN) {
+            DrawBtn(COL_BTN2_NORM, COL_BTN2_HOT);
             return TRUE;
         }
         break;
     }
 
-                    // ── Button click: kick off background scan ────────────────────────────
+
     case WM_COMMAND: {
         if (LOWORD(wParam) == ID_START_BTN &&
             HIWORD(wParam) == BN_CLICKED &&
@@ -779,12 +850,23 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 nullptr, 0, ScanThreadProc, nullptr, 0, nullptr);
             if (hThread) CloseHandle(hThread);
         }
+
+        if (LOWORD(wParam) == ID_MARK_BTN &&
+            HIWORD(wParam) == BN_CLICKED &&
+            g_appState == STATE_MENU)
+        {
+            time_t now = ::time(nullptr);
+            SaveLastPressedTime(now);
+            if (g_hLastScanLabel)
+                SetWindowTextW(g_hLastScanLabel, FormatTimeSince(now).c_str());
+            InvalidateRect(g_hMarkBtn, nullptr, TRUE);
+        }
         return 0;
     }
 
-                   // ── Scan finished: populate columns, switch to running view ───────────
+
     case WM_SCAN_DONE: {
-        // Fill each edit column
+
         const std::string* sections[3] = {
             &g_report.cpu, &g_report.gpu, &g_report.ram };
 
@@ -801,12 +883,12 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             SetWindowTextW(g_hEdit[i], wText.c_str());
         }
 
-        // Swap views
+
         g_appState = STATE_RUNNING;
         ShowMenu(false);
         ShowEdits(true);
 
-        // Trigger layout for the edit columns
+
         RECT rc; GetClientRect(hWnd, &rc);
         SendMessage(hWnd, WM_SIZE, 0,
             MAKELPARAM(rc.right - rc.left, rc.bottom - rc.top));
@@ -822,7 +904,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nShow) {
 
-    // Load CSV databases (fast — no WMI yet)
+
     g_cpuDb = LoadCSV("CPU_UserBenchmarks.csv");
     g_gpuDb = LoadCSV("GPU_UserBenchmarks.csv");
     g_ramDb = LoadCSV("RAM_UserBenchmarks.csv");
@@ -860,7 +942,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nShow) {
     RECT rc;
     GetClientRect(g_hWnd, &rc);
 
-    // ── Three benchmark columns (hidden until scan completes) ──────────────
+
     DWORD editStyle = WS_CHILD | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL;
     g_hEdit[0] = CreateWindowEx(WS_EX_CLIENTEDGE, L"EDIT", nullptr, editStyle,
         0, 0, 10, 10, g_hWnd, nullptr, hInstance, nullptr);
@@ -869,7 +951,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nShow) {
     g_hEdit[2] = CreateWindowEx(WS_EX_CLIENTEDGE, L"EDIT", nullptr, editStyle,
         0, 0, 10, 10, g_hWnd, nullptr, hInstance, nullptr);
 
-    // ── Start-menu static labels ───────────────────────────────────────────
+
     DWORD lblStyle = WS_CHILD | WS_VISIBLE | SS_CENTER;
 
     g_hMenuTitle = CreateWindowEx(0, L"STATIC",
@@ -882,36 +964,52 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nShow) {
         lblStyle | SS_CENTERIMAGE, 0, 0, 10, 10,
         g_hWnd, nullptr, hInstance, nullptr);
 
-    // ── Owner-draw launch button ───────────────────────────────────────────
+
     g_hStartBtn = CreateWindowEx(0, L"BUTTON",
         L"RUN BENCHMARK",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
         0, 0, 10, 10,
         g_hWnd, (HMENU)(INT_PTR)ID_START_BTN, hInstance, nullptr);
 
-    // ── Fonts ──────────────────────────────────────────────────────────────
-    // Title: large, bold
+
+    {
+        time_t saved = LoadLastPressedTime();
+        std::wstring labelText = FormatTimeSince(saved);
+        g_hLastScanLabel = CreateWindowEx(0, L"STATIC",
+            labelText.c_str(),
+            WS_CHILD | WS_VISIBLE | SS_CENTER,
+            0, 0, 10, 10,
+            g_hWnd, nullptr, hInstance, nullptr);
+    }
+
+
+    g_hMarkBtn = CreateWindowEx(0, L"BUTTON",
+        L"UPDATE CVS FILES",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+        0, 0, 10, 10,
+        g_hWnd, (HMENU)(INT_PTR)ID_MARK_BTN, hInstance, nullptr);
+
+
     g_hFontTitle = CreateFont(
         32, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
         CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
         DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
 
-    // Subtitle
     g_hFontSub = CreateFont(
         16, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
         CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
         DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
 
-    // Button label — slightly larger, bold
+
     g_hFontBtn = CreateFont(
         16, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
         CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
         DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
 
-    // Monospaced font for benchmark columns
+
     g_hFontMono = CreateFont(
         16, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
@@ -920,15 +1018,19 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nShow) {
     if (!g_hFontMono)
         g_hFontMono = (HFONT)GetStockObject(SYSTEM_FIXED_FONT);
 
-    // Apply fonts to menu controls
+
     if (g_hMenuTitle && g_hFontTitle)
         SendMessage(g_hMenuTitle, WM_SETFONT, (WPARAM)g_hFontTitle, FALSE);
     if (g_hMenuSub && g_hFontSub)
         SendMessage(g_hMenuSub, WM_SETFONT, (WPARAM)g_hFontSub, FALSE);
     if (g_hStartBtn && g_hFontBtn)
         SendMessage(g_hStartBtn, WM_SETFONT, (WPARAM)g_hFontBtn, FALSE);
+    if (g_hLastScanLabel && g_hFontSub)
+        SendMessage(g_hLastScanLabel, WM_SETFONT, (WPARAM)g_hFontSub, FALSE);
+    if (g_hMarkBtn && g_hFontBtn)
+        SendMessage(g_hMarkBtn, WM_SETFONT, (WPARAM)g_hFontBtn, FALSE);
 
-    // Initial layout (positions all menu controls)
+
     LayoutMenuControls(g_hWnd);
 
     ShowWindow(g_hWnd, nShow);
@@ -940,7 +1042,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nShow) {
         DispatchMessage(&msg);
     }
 
-    // Cleanup
+
     if (g_hFontTitle) DeleteObject(g_hFontTitle);
     if (g_hFontSub)   DeleteObject(g_hFontSub);
     if (g_hFontBtn)   DeleteObject(g_hFontBtn);
