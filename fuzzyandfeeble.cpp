@@ -1,4 +1,7 @@
 #define NOMINMAX //for min & max function
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#pragma comment(lib, "ws2_32.lib")
 #include <wbemidl.h> //for WMI
 #include <comdef.h> //for WMI
 #include <algorithm> //for transform function
@@ -19,6 +22,108 @@ struct MatchResult {
     bool found = false;
     int totalInDb = 0;
 };
+
+
+
+
+struct Url {
+    std::string host;
+    std::string path;
+    std::string port;
+};
+
+static Url ParseUrl(const std::string& URL)
+{
+    Url url;
+    url.port = "80";
+    std::string stripped = URL;
+
+    auto schemeEnd = stripped.find("://");
+    if (schemeEnd != std::string::npos)
+        stripped = stripped.substr(schemeEnd + 3);
+
+    auto slashPos = stripped.find('/');
+    if (slashPos == std::string::npos) {
+        url.host = stripped;
+        url.path = "/";
+    }
+    else {
+        url.host = stripped.substr(0, slashPos);
+        url.path = stripped.substr(slashPos);
+    }
+
+    auto colonPos = url.host.find(':');
+    if (colonPos != std::string::npos) {
+        url.port = url.host.substr(colonPos + 1);
+        url.host = url.host.substr(0, colonPos);
+    }
+    return url;
+}
+
+static std::string HttpGet(const std::string& URL)
+{
+    Url url = ParseUrl(URL);
+
+    addrinfo hints{}, * res = nullptr;
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+
+    if (getaddrinfo(url.host.c_str(), url.port.c_str(), &hints, &res) != 0)
+        throw std::runtime_error("DNS resolution failed for: " + url.host);
+
+    SOCKET sock = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    if (sock == INVALID_SOCKET) {
+        freeaddrinfo(res);
+        throw std::runtime_error("Failed to create socket");
+    }
+
+    if (connect(sock, res->ai_addr, static_cast<int>(res->ai_addrlen)) != 0) {
+        freeaddrinfo(res);
+        closesocket(sock);
+        throw std::runtime_error("Connection failed to: " + url.host);
+    }
+    freeaddrinfo(res);
+
+    std::string request =
+        "GET " + url.path + " HTTP/1.1\r\n"
+        "Host: " + url.host + "\r\n"
+        "User-Agent: cpp-csv-reader/1.0\r\n"
+        "Accept: */*\r\n"
+        "Connection: close\r\n"
+        "\r\n";
+
+    send(sock, request.c_str(), static_cast<int>(request.size()), 0);
+
+    std::string response;
+    char buffer[4096];
+    int bytesRead = 0;
+    while ((bytesRead = recv(sock, buffer, sizeof(buffer) - 1, 0)) > 0) {
+        buffer[bytesRead] = '\0';
+        response += buffer;
+    }
+    closesocket(sock);
+
+    auto headerEnd = response.find("\r\n\r\n");
+    if (headerEnd == std::string::npos)
+        throw std::runtime_error("Bad HTTP response from: " + URL);
+
+    return response.substr(headerEnd + 4);
+}
+
+static bool DownloadToFile(const std::string& url, const std::string& filepath)
+{
+    try {
+        std::string body = HttpGet(url);
+        std::ofstream f(filepath, std::ios::binary);
+        if (!f.is_open()) return false;
+        f.write(body.c_str(), body.size());
+        return true;
+    }
+    catch (...) {
+        return false;
+    }
+}
+
 
 
 static std::vector <std::string> SplitCSVRow(const std::string& line) {
@@ -569,7 +674,7 @@ static std::string BuildRAMSection(
                 MatchResult m = FindBestMatch(desc, ramDb);
                 if (capGB < 4) {
                     out << "  Matched  :\r\n  (RAM under 4GB Obsolete and not Aggregated)\r\n\r\n"
-                        << "  Rank     :\r\n  " 
+                        << "  Rank     :\r\n  "
                         << RankLabel(0, m.totalInDb);
                 }
                 else if (m.found) {
@@ -632,7 +737,8 @@ static HFONT g_hFontMono = nullptr;
 
 #define ID_START_BTN  1001
 #define ID_MARK_BTN   1002
-#define WM_SCAN_DONE  (WM_APP + 1)
+#define WM_SCAN_DONE   (WM_APP + 1)
+#define WM_UPDATE_DONE (WM_APP + 2)
 
 static const COLORREF COL_BG = RGB(28, 28, 28);  // dark grey
 static const COLORREF COL_TEXT = RGB(255, 255, 255);  // white text
@@ -690,6 +796,35 @@ static DWORD WINAPI ScanThreadProc(LPVOID) {
     WMISession wmi;
     g_report = BuildReport(wmi, g_cpuDb, g_gpuDb, g_ramDb);
     PostMessage(g_hWnd, WM_SCAN_DONE, 0, 0);
+    return 0;
+}
+
+
+static DWORD WINAPI UpdateThreadProc(LPVOID)
+{
+    struct CsvSource {
+        const char* url;
+        const char* file;
+    };
+
+    static const CsvSource sources[] = {
+        { "http://www.userbenchmark.com/resources/download/csv/CPU_UserBenchmarks.csv", "CPU_UserBenchmarks.csv" },
+        { "http://www.userbenchmark.com/resources/download/csv/GPU_UserBenchmarks.csv", "GPU_UserBenchmarks.csv" },
+        { "http://www.userbenchmark.com/resources/download/csv/RAM_UserBenchmarks.csv", "RAM_UserBenchmarks.csv" },
+    };
+
+    bool allOk = true;
+    for (const auto& src : sources) {
+        if (!DownloadToFile(src.url, src.file))
+            allOk = false;
+    }
+
+
+    g_cpuDb = LoadCSV("CPU_UserBenchmarks.csv");
+    g_gpuDb = LoadCSV("GPU_UserBenchmarks.csv");
+    g_ramDb = LoadCSV("RAM_UserBenchmarks.csv");
+
+    PostMessage(g_hWnd, WM_UPDATE_DONE, allOk ? 1 : 0, 0);
     return 0;
 }
 
@@ -855,11 +990,16 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             HIWORD(wParam) == BN_CLICKED &&
             g_appState == STATE_MENU)
         {
-            time_t now = ::time(nullptr);
-            SaveLastPressedTime(now);
-            if (g_hLastScanLabel)
-                SetWindowTextW(g_hLastScanLabel, FormatTimeSince(now).c_str());
+
+            EnableWindow(g_hMarkBtn, FALSE);
+            SetWindowTextW(g_hMarkBtn, L"Updating\u2026");
             InvalidateRect(g_hMarkBtn, nullptr, TRUE);
+            if (g_hLastScanLabel)
+                SetWindowTextW(g_hLastScanLabel, L"Downloading CSV files\u2026");
+
+            HANDLE hThread = CreateThread(
+                nullptr, 0, UpdateThreadProc, nullptr, 0, nullptr);
+            if (hThread) CloseHandle(hThread);
         }
         return 0;
     }
@@ -895,6 +1035,22 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
     }
 
+    case WM_UPDATE_DONE: {
+
+        SetWindowTextW(g_hMarkBtn, L"UPDATE CVS FILES");
+        InvalidateRect(g_hMarkBtn, nullptr, TRUE);
+
+        time_t now = ::time(nullptr);
+        SaveLastPressedTime(now);
+
+        std::wstring labelText = (wParam == 1)
+            ? FormatTimeSince(now)
+            : (FormatTimeSince(now) + L" (some downloads failed)");
+        if (g_hLastScanLabel)
+            SetWindowTextW(g_hLastScanLabel, labelText.c_str());
+        return 0;
+    }
+
     case WM_DESTROY:
         PostQuitMessage(0);
         return 0;
@@ -904,6 +1060,8 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nShow) {
 
+    WSADATA wsaData;
+    WSAStartup(MAKEWORD(2, 2), &wsaData);
 
     g_cpuDb = LoadCSV("CPU_UserBenchmarks.csv");
     g_gpuDb = LoadCSV("GPU_UserBenchmarks.csv");
@@ -955,12 +1113,12 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nShow) {
     DWORD lblStyle = WS_CHILD | WS_VISIBLE | SS_CENTER;
 
     g_hMenuTitle = CreateWindowEx(0, L"STATIC",
-        L"HARDWARE BENCHMARK RANKER",
+        L"HARDWARE BENCHMARKER",
         lblStyle, 0, 0, 10, 10,
         g_hWnd, nullptr, hInstance, nullptr);
 
     g_hMenuSub = CreateWindowEx(0, L"STATIC",
-        L"Detect and rank your CPU, GPU & RAM\nagainst the UserBenchmarks community database.",
+        L"Detect and rank your CPU, GPU and RAM against an open-source community database.",
         lblStyle | SS_CENTERIMAGE, 0, 0, 10, 10,
         g_hWnd, nullptr, hInstance, nullptr);
 
@@ -1049,5 +1207,6 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nShow) {
     if (g_hFontMono)  DeleteObject(g_hFontMono);
     if (g_hDarkBrush) DeleteObject(g_hDarkBrush);
 
+    WSACleanup();
     return 0;
 }
